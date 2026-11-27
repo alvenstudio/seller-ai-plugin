@@ -23,6 +23,19 @@ description: "Seller AI из терминала (CLI): те же инструм�
 Пример: `supplies_orders_list` магазина с 50 заявками — 260 тыс. символов ответа через MCP, с
 `--select 'items[].{order_number,state}'` — 2,7 тыс. Прочитанное CLI не перечитывать через MCP ради показа.
 
+## Задания поставки FBO
+
+Подачу от плана до этикеток делает сервер (`supplies_jobs_*`, навык `supplies-create`): терминал её не держит.
+
+```bash
+python3 scripts/seller_ai.py jobs start plan.json --store <id>      # сразу: job_id, этап; тот же файл — то же задание
+python3 scripts/seller_ai.py jobs watch <job_id> --store <id>      # строка JSON на событие; 8 — нужен ответ пользователя
+python3 scripts/seller_ai.py jobs confirm <job_id> --revision 2 --action confirm --store <id>
+python3 scripts/seller_ai.py jobs labels <job_id> --out labels --store <id>   # PDF готовых наборов
+```
+
+`watch` прервался (Ctrl+C, обрыв) — задание идёт дальше; продолжить с `--after <cursor последней строки>`.
+
 ## Вход
 
 ```bash

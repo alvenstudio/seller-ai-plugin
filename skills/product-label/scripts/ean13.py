@@ -1,5 +1,6 @@
 """EAN-13 для этикеток: проверка, дописывание контрольной цифры, новый код. Чистые функции, без зависимостей."""
 import random
+import sys
 
 
 def ean13_check_digit(code12: str) -> str:
@@ -46,4 +47,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # Windows пишет в кодовой странице консоли (cp1251), и «→» роняет скрипт (отчёт 10.11.2026): всегда UTF-8.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(main())

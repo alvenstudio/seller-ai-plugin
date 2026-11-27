@@ -10,6 +10,12 @@
     python3 seller_ai.py help ИНСТРУМЕНТ [--json]
     python3 seller_ai.py ИНСТРУМЕНТ [АРГУМЕНТЫ] [ФЛАГИ]      (то же самое: call ИНСТРУМЕНТ …)
     python3 seller_ai.py batch ФАЙЛ|- [--run МЕТКА] [ФЛАГИ] [--keep-going]
+    python3 seller_ai.py jobs start ФАЙЛ|- [--store ID]     задание поставки FBO: идёт на сервере, ответ сразу
+    python3 seller_ai.py jobs status|stop|retry JOB [--store ID] [--json]
+    python3 seller_ai.py jobs list [--all] [--store ID]
+    python3 seller_ai.py jobs watch JOB [--after N] [--store ID]   события строками JSON, курсор — чтобы продолжить
+    python3 seller_ai.py jobs confirm JOB --revision N [--action ОТВЕТ] [--store ID]
+    python3 seller_ai.py jobs labels JOB --out ПАПКА [--store ID]   PDF этикеток задания
 
 Аргументы: JSON-объект, @файл.json, - (JSON со stdin), ключ=строка, ключ:=JSON (число, true, массив, объект);
 ключ с точкой (body.mode=add) — вложенное поле.
@@ -22,10 +28,15 @@ batch: строки JSON {"id": …, "tool": …, "args": {…}, "yes": true} �
 — из метки, id, инструмента и аргументов, так что тот же запуск снова не отправит сделанное, а исправленная строка уйдёт
 заново. Необратимая строка уходит только с "yes": true у неё самой. Первая ошибка останавливает, если нет --keep-going.
 
+jobs: задание (supplies_jobs_*) делает Seller AI — от черновиков до этикеток, — а не терминал: start отвечает сразу,
+Ctrl+C в watch, закрытый чат и новый клиент задание не останавливают; watch печатает по строке JSON на событие и
+выходит, когда задание закончено (0 — done, 1 — failed или stopped) или спрашивает решение (8); продолжить с того же
+места — --after последнего cursor. Ключ start — из тела: тот же файл снова даёт то же задание.
+
 Вывод — JSON в stdout (ошибка — {"error", "exit", "detail"}), предупреждения сервера — «warning <код>: …» в stderr.
 Коды выхода: 0 готово (или команда принята и идёт — без --wait); 1 ошибка инструмента или команда закончилась не
 succeeded; 2 неверный вызов (ничего не отправлено); 3 нужно --yes (ничего не отправлено); 4 нужен вход; 5 сеть или
-сервер; 6 повторить позже (retry_after); 7 команда ещё идёт после --wait.
+сервер; 6 повторить позже (retry_after); 7 команда ещё идёт после --wait; 8 задание ждёт решения пользователя.
 
 Окружение: SELLER_AI_SERVER (по умолчанию https://seller.alven.studio), SELLER_AI_TOKEN (токен вместо входа),
 SELLER_AI_CONFIG_DIR (где лежит вход; по умолчанию ~/.config/seller-ai, файл auth.json, права 600).
@@ -1033,8 +1044,9 @@ def select(value, expr):
 
 # ---- командная строка ------------------------------------------------------------------------------------------------
 
-FLAGS_WITH_VALUE = {"--select", "--timeout", "--out", "--server", "--run", "--code"}
-FLAGS = {"--wait", "--yes", "--dry-run", "--raw", "--json", "--keep-going", "--token", "-h", "--help"}
+FLAGS_WITH_VALUE = {"--select", "--timeout", "--out", "--server", "--run", "--code", "--store", "--after", "--revision",
+                    "--action", "--key"}
+FLAGS = {"--wait", "--yes", "--dry-run", "--raw", "--json", "--keep-going", "--token", "--all", "-h", "--help"}
 
 
 def _options(tokens):
@@ -1350,13 +1362,126 @@ def cmd_batch(client, opts, rest):
     return first_code
 
 
+# ---- задания поставки FBO -----------------------------------------------------------------------------------------------
+
+JOB_FINISHED = ("done", "failed", "stopped")
+# Сколько ждать между чтениями событий: не чаще раза в 2 с и не реже раза в 30 с, по next_check_at задания.
+WATCH_MIN, WATCH_MAX = 2, 30
+
+
+def job_brief(job):
+    """Задание кратко: где оно, что спрашивает, почему ждёт, сколько сделано — без шагов и плана."""
+    job = job if isinstance(job, dict) else {}
+    decision = job.get("decision") if isinstance(job.get("decision"), dict) else None
+    return {"job_id": job.get("job_id"), "state": job.get("state"), "phase": job.get("phase"),
+            "revision": job.get("revision"),
+            "decision": decision and {k: decision.get(k) for k in ("code", "message", "options")},
+            "blocked_reason": job.get("blocked_reason"), "next_check_at": job.get("next_check_at"),
+            "eta": job.get("eta"), "eta_unknown_reason": job.get("eta_unknown_reason"),
+            "progress": job.get("progress"), "milestones": job.get("milestones"),
+            "events_cursor": job.get("events_cursor"), "error": job.get("error")}
+
+
+def _pause_until(text):
+    at = _epoch(text)
+    if at is None:
+        return WATCH_MIN
+    return min(WATCH_MAX, max(WATCH_MIN, at - time.time()))
+
+
+def _watch(client, args, after):
+    """События задания строками JSON (с cursor) до конца задания или до решения пользователя."""
+    while True:
+        page = client.call("supplies_jobs_events", dict(args, after=after, limit=100)) or {}
+        items = page.get("items") or []
+        for event in items:
+            after = event.get("id", after)
+            _write(sys.stdout, json.dumps(dict(event, cursor=after), ensure_ascii=False) + "\n")
+        if page.get("more"):
+            continue
+        state = page.get("state")
+        if state in JOB_FINISHED:
+            return 0 if state == "done" else 1
+        job = (client.call("supplies_jobs_get", args) or {}).get("job") or {}
+        if job.get("state") == "waiting_user" and isinstance(job.get("decision"), dict):
+            _write(sys.stdout, json.dumps({"decision": job["decision"], "revision": job.get("revision"),
+                                           "cursor": after}, ensure_ascii=False) + "\n")
+            return 8
+        time.sleep(_pause_until(job.get("next_check_at")))
+
+
+def cmd_jobs(client, opts, rest):
+    """Задания поставки FBO (supplies_jobs_*): подача от плана до этикеток идёт на сервере, а не в этом процессе."""
+    usage = "jobs start ФАЙЛ|- | status JOB | list | watch JOB | confirm JOB --revision N | stop JOB | retry JOB | labels JOB --out ПАПКА"
+    if not rest:
+        raise UsageError(usage)
+    sub, rest = rest[0], rest[1:]
+    base = {"store_id": opts["store"]} if opts.get("store") else {}
+
+    def one():
+        if len(rest) != 1:
+            raise UsageError(f"jobs {sub}: нужен job_id задания")
+        return dict(base, job=rest[0])
+
+    def show(body):
+        _print(body if opts.get("json") else job_brief((body or {}).get("job")))
+        return 0
+
+    if sub == "start":
+        if len(rest) != 1:
+            raise UsageError("jobs start ФАЙЛ|-: тело supplies_jobs_start (JSON)")
+        body = _object(sys.stdin.read() if rest[0] == "-" else _read(rest[0].lstrip("@"), rest[0]), rest[0])
+        intent = opts.get("key") or key("supplies_jobs_start", base.get("store_id"), body)
+        return show(client.call("supplies_jobs_start", dict(base, body=body), idempotency_key=intent))
+    if sub == "status":
+        return show(client.call("supplies_jobs_get", one()))
+    if sub == "list":
+        _print(client.call("supplies_jobs_list", dict(base, state="all" if opts.get("all") else "active")))
+        return 0
+    if sub == "confirm":
+        try:
+            body = {"revision": int(opts.get("revision"))}
+        except (TypeError, ValueError):
+            raise UsageError("jobs confirm: --revision N — ревизия плана, которую видел пользователь")
+        if opts.get("action"):
+            body["action"] = opts["action"]
+        return show(client.call("supplies_jobs_confirm", dict(one(), body=body)))
+    if sub in ("stop", "retry"):
+        return show(client.call(f"supplies_jobs_{sub}", dict(one(), body={})))
+    if sub == "watch":
+        try:
+            after = int(opts.get("after") or 0)
+        except ValueError:
+            raise UsageError("jobs watch: --after N — cursor последнего прочитанного события")
+        return _watch(client, one(), after)
+    if sub == "labels":
+        if not opts.get("out"):
+            raise UsageError("jobs labels: --out ПАПКА — куда сохранить PDF")
+        os.makedirs(opts["out"], exist_ok=True)
+        art = client.call("supplies_jobs_artifacts", one()) or {}
+        saved, waiting = [], []
+        for bundle in art.get("label_bundles") or []:
+            if bundle.get("state") != "ready":
+                waiting.append(bundle.get("bundle_id"))
+                continue
+            for f in bundle.get("files") or []:
+                got = client.call("supplies_cargo_labels_bundles_file",
+                                  dict(base, bundle=bundle.get("bundle_id"), file=f.get("file")), out=opts["out"])
+                path = got.get("file") if isinstance(got, dict) else None
+                saved.append({"file": path, "name": f.get("name"), "places": f.get("places"),
+                              "warnings": f.get("warnings") or []})
+        _print({"saved": saved, "bundles_not_ready": waiting})
+        return 0
+    raise UsageError(usage)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     client = None
     try:
         opts, rest = _options(argv)
         if not rest or opts.get("help") or opts.get("h"):
-            if rest and rest[0] not in ("help", "tools", "login", "logout", "status", "batch", "call"):
+            if rest and rest[0] not in ("help", "tools", "login", "logout", "status", "batch", "call", "jobs"):
                 rest = ["help", rest[0]]
             else:
                 _write(sys.stdout, __doc__)
@@ -1376,6 +1501,8 @@ def main(argv=None):
             return cmd_help(client, opts, rest)
         if command == "batch":
             return cmd_batch(client, opts, rest)
+        if command == "jobs":
+            return cmd_jobs(client, opts, rest)
         if command == "call":
             if not rest:
                 raise UsageError("call: нет имени инструмента")
@@ -1401,4 +1528,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # Windows пишет в кодовой странице консоли (cp1251), и «→» роняет скрипт (отчёт 10.11.2026): всегда UTF-8.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     sys.exit(main())

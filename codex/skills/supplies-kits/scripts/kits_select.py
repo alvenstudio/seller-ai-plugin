@@ -10,7 +10,8 @@
     python3 kits_select.py by_need in.json  # {"rows": [...], "need": [{"cluster_id", "name", "need", "ads"}],
                                             #  "exclude_supply_ids": [...], "total": 1128 | null, "node_limit": 1000000,
                                             #  "packing": {...} | null, "allow_repack": true}
-                                            #  → по поставке на нуждающийся кластер: больше покрыто (ровно total —
+                                            #  → кругами по поставке на кластер с непокрытой потребностью: больше
+                                            #  покрыто (ровно total —
                                             #  лучше всего) → меньше поставок другого типа мест → больше штук начатых →
                                             #  меньше заявок; остаток новой заявки — только в кластеры с продажами
 
@@ -339,7 +340,13 @@ _Opt = namedtuple("_Opt", "q st order units days cov gi row rep")
 
 
 def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None, allow_repack=True):
-    """По одной целой поставке на нуждающийся кластер; что не покрыто готовыми поставками — остаток новой заявкой.
+    """Целые поставки по потребности кластеров; что не покрыто готовыми поставками — остаток новой заявкой.
+
+    Подбор идёт кругами. Круг берёт не больше одной поставки на кластер, у которого потребность ещё не покрыта, по
+    приоритетам ниже; следующий круг — то же по непокрытому остатку и остатку `total`, а заявки, взятые раньше,
+    в нём уже начатые: круг сначала добирает их, а не начинает новую. Круги идут, пока потребность не покрыта,
+    `total` не набран и кандидаты есть. Отчёт 12.11.2026: при объёме больше одной заявки потребность кластера больше
+    одной его поставки, и одна поставка на кластер взяла 1176 из 5760, отдав остальное новой заявке.
 
     Владелец, 08.11.2026: «Давай приоритетно брать такие поставки, чтобы потребность максимально покрыть. Лучше будет
     если суперами покроем потребность, чем новые заявки подавать. Новые заявки хуже того если мы не будем брать
@@ -358,12 +365,13 @@ def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None
     раньше слоты не найти.
 
     `total` — общий объём, который назвал пользователь («ровно 1128»): взятое + `left_for_new_order` = total, кластер
-    с поставками, не вошедшими в подбор, — в `over_total`. Без `total` каждый кластер берёт поставку целиком, и взятое
-    бывает больше потребности. Остаток новой заявки (`new_order`) — только в кластеры потребности с продажами
+    с поставками, ни одна из которых не вошла в подбор, — в `over_total`. Без `total` кластер берёт поставки целиком, и
+    взятое бывает больше потребности. По кластеру — `supplies`, все взятые поставки, и их сумма `quantity`. Остаток новой заявки (`new_order`) — только в кластеры потребности с продажами
     (`ads` > 0): по непокрытой потребности, больший — первым; излишек сверх неё при `total` — в кластер с наибольшим
     ADS. Непокрытое там, где продаж нет, — `no_sales`, новой заявке не отдаётся. `ads` не передан ни одному кластеру —
     продаж не проверить: `sales_checked: false`, остаток — по непокрытой потребности всех кластеров.
-    `started_leftovers_not_taken` — невзятые поставки начатых заявок (назвать пользователю); `repack` — взятые
+    `started_leftovers_not_taken` — невзятые поставки начатых заявок и заявок, взятых подбором частично (назвать
+    пользователю); `from_started_orders` — штук из заявок, начатых до подбора; `repack` — взятые
     поставки другого типа мест, как их везти; `held_for_packing` — такие поставки, не взятые без `allow_repack`."""
     free, held = _packed(_free_rows(rows, exclude), packing, allow_repack)
     budget = None if total is None else int(total)
@@ -383,6 +391,98 @@ def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None
         seen[cid] = {"idx": idx, "cluster_id": cid, "name": n.get("name"), "need": want,
                      "ads": None if ads is None else float(ads)}
         wants.append(seen[cid])
+    orig_started = {str(r["supply_id"]) for r in free if r.get("started")}
+    picked, used, touched, got, proven = [], set(), set(), {}, True  # picked — [(кластер, _Opt)] всех кругов
+    while True:
+        left = None if budget is None else budget - sum(x.q for _, x in picked)
+        if left == 0:
+            break
+        round_wants = [dict(w, need=w["need"] - got.get(w["cluster_id"], 0)) for w in wants
+                       if w["need"] > got.get(w["cluster_id"], 0)]
+        # Заявка, поставку которой уже взяли, — начатая: следующий круг сначала добирает её, а не начинает новую.
+        round_rows = [dict(r, started=bool(r.get("started")) or str(r["order_id"]) in touched)
+                      for r in free if str(r["supply_id"]) not in used]
+        if not round_wants or not round_rows:
+            break
+        best, nodes = _by_need_round(round_rows, round_wants, left, node_limit)
+        proven = proven and nodes <= node_limit
+        if best is None and not picked:
+            raise KitError(f"Подбор по потребности не уложился в {node_limit} шагов")
+        if not best:
+            break
+        for w, x in best:
+            picked.append((w, x))
+            used.add(str(x.row["supply_id"]))
+            touched.add(x.order)
+            got[w["cluster_id"]] = got.get(w["cluster_id"], 0) + x.q
+    cand = {}
+    for r in free:
+        cand.setdefault(str(r["cluster_id"]), []).append(r)
+    by_cluster = {}
+    for w, x in picked:
+        by_cluster.setdefault(w["cluster_id"], []).append(x)
+    rows_taken = [x.row for _, x in picked]
+    out, over_total = [], []
+    for w in sorted(wants, key=lambda w: w["idx"]):
+        xs = by_cluster.get(w["cluster_id"])
+        if not xs:
+            if cand.get(w["cluster_id"]):
+                over_total.append({"cluster_id": w["cluster_id"], "name": w["name"], "need": w["need"]})
+            continue
+        q, ads = sum(x.q for x in xs), w["ads"] or 0
+        out.append({"cluster_id": w["cluster_id"], "name": w["name"] or xs[0].row.get("cluster"), "need": w["need"],
+                    "supplies": [x.row for x in xs], "quantity": q, "over": max(0, q - w["need"]),
+                    "short": max(0, w["need"] - q),
+                    "over_days": round((q - w["need"]) / ads, 1) if ads > 0 and q > w["need"] else None,
+                    "repack": [x.row["repack"] for x in xs if x.row.get("repack")]})
+    missing = [{"cluster_id": w["cluster_id"], "name": w["name"], "need": w["need"]}
+               for w in wants if not cand.get(w["cluster_id"])]
+    taken = sum(x.q for _, x in picked)
+    # Остаток новой заявки — только туда, где товар продаётся (без данных о продажах — везде).
+    need_left = {w["cluster_id"]: max(0, w["need"] - got.get(w["cluster_id"], 0)) for w in wants}
+    sales_checked = any(w["ads"] is not None for w in wants)
+    sells = [w for w in wants if not sales_checked or (w["ads"] or 0) > 0]
+    selling = {w["cluster_id"] for w in sells}
+    tail = {}
+    if budget is None:
+        tail = {w["cluster_id"]: need_left[w["cluster_id"]] for w in sells if need_left[w["cluster_id"]]}
+        left = sum(tail.values())
+    else:
+        left = rest = budget - taken
+        for w in sorted((w for w in sells if need_left[w["cluster_id"]]),
+                        key=lambda w: (-need_left[w["cluster_id"]], -(w["ads"] or 0), w["idx"])):
+            if not rest:
+                break
+            tail[w["cluster_id"]] = min(rest, need_left[w["cluster_id"]])
+            rest -= tail[w["cluster_id"]]
+        if rest and sells:  # продающая потребность покрыта, а штуки остались — туда, где продаж больше всего
+            top_w = max(sells, key=lambda w: ((w["ads"] or 0), -w["idx"]))
+            tail[top_w["cluster_id"]] = tail.get(top_w["cluster_id"], 0) + rest
+    new_order = [{"cluster_id": w["cluster_id"],
+                  "name": w["name"] or (cand.get(w["cluster_id"]) or [{}])[0].get("cluster"),
+                  "quantity": tail[w["cluster_id"]], "ads": w["ads"]} for w in wants if w["cluster_id"] in tail]
+    no_sales = [{"cluster_id": w["cluster_id"], "name": w["name"], "need_left": need_left[w["cluster_id"]],
+                 "ads": w["ads"]} for w in wants if w["cluster_id"] not in selling and need_left[w["cluster_id"]]]
+    # Невзятые поставки начатых заявок и заявок, взятых этим подбором частично: их слот не перенести, они сгорят.
+    leftovers = sorted((r for r in free if (str(r["supply_id"]) in orig_started or str(r["order_id"]) in touched)
+                        and str(r["supply_id"]) not in used),
+                       key=lambda r: (_slot_key(r.get("timeslot_from")), str(r["order_id"]), str(r["supply_id"])))
+    result = {"clusters": out, "missing": missing, "taken_units": taken,
+              "need_units": sum(w["need"] for w in wants), "left_for_new_order": left,
+              "new_order": new_order, "no_sales": no_sales, "sales_checked": sales_checked,
+              "from_started_orders": sum(x.q for _, x in picked if str(x.row["supply_id"]) in orig_started), "started_leftovers_not_taken": leftovers,
+              "orders": sorted({r["order_id"] for r in rows_taken}),
+              "slots": sorted({r.get("timeslot_from") for r in rows_taken}, key=lambda v: (_slot_key(v), str(v))),
+              "proven": proven, "repack": _repacks(rows_taken), "held_for_packing": held}
+    if budget is not None:
+        result.update({"total": budget, "over_total": over_total, "exact": taken == budget})
+    return result
+
+
+def _by_need_round(free, wants, budget, node_limit):
+    """Один круг `by_need`: не больше одной поставки на кластер `wants` (их `need` — ещё не покрытое), взятое
+    не больше `budget` (None — без предела). → ([(кластер, _Opt)] или None — перебор не нашёл ни одного
+    подбора, шагов)."""
     cand = {}
     for r in free:
         cand.setdefault(str(r["cluster_id"]), []).append(r)
@@ -569,63 +669,7 @@ def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None
                     -sum(x.days for x in chosen) - low[g][1], -ranks(orders)) <= best_score
 
     best, _, nodes = _search([[(x.q, x, None) for x in o] for o in opts], score, target, prune, arrange, node_limit)
-    if best is None:
-        raise KitError(f"Подбор по потребности не уложился в {node_limit} шагов")
-    pick = {x.gi: x for x in best}
-    got = {groups[x.gi]["cluster_id"]: x.q for x in best}
-    out, over_total = [], []
-    for gi in sorted(range(n), key=lambda g: groups[g]["idx"]):
-        w, x = groups[gi], pick.get(gi)
-        if x is None:
-            over_total.append({"cluster_id": w["cluster_id"], "name": w["name"], "need": w["need"]})
-            continue
-        ads = w["ads"] or 0
-        out.append({"cluster_id": w["cluster_id"], "name": w["name"] or x.row.get("cluster"), "need": w["need"],
-                    "supply": x.row, "quantity": x.q, "over": max(0, x.q - w["need"]),
-                    "short": max(0, w["need"] - x.q),
-                    "over_days": round((x.q - w["need"]) / ads, 1) if ads > 0 and x.q > w["need"] else None,
-                    "repack": x.row.get("repack")})
-    missing = [{"cluster_id": w["cluster_id"], "name": w["name"], "need": w["need"]}
-               for w in wants if not cand.get(w["cluster_id"])]
-    taken = sum(x.q for x in best)
-    # Остаток новой заявки — только туда, где товар продаётся (без данных о продажах — везде).
-    need_left = {w["cluster_id"]: max(0, w["need"] - got.get(w["cluster_id"], 0)) for w in wants}
-    sales_checked = any(w["ads"] is not None for w in wants)
-    sells = [w for w in wants if not sales_checked or (w["ads"] or 0) > 0]
-    selling = {w["cluster_id"] for w in sells}
-    tail = {}
-    if budget is None:
-        tail = {w["cluster_id"]: need_left[w["cluster_id"]] for w in sells if need_left[w["cluster_id"]]}
-        left = sum(tail.values())
-    else:
-        left = rest = budget - taken
-        for w in sorted((w for w in sells if need_left[w["cluster_id"]]),
-                        key=lambda w: (-need_left[w["cluster_id"]], -(w["ads"] or 0), w["idx"])):
-            if not rest:
-                break
-            tail[w["cluster_id"]] = min(rest, need_left[w["cluster_id"]])
-            rest -= tail[w["cluster_id"]]
-        if rest and sells:  # продающая потребность покрыта, а штуки остались — туда, где продаж больше всего
-            top_w = max(sells, key=lambda w: ((w["ads"] or 0), -w["idx"]))
-            tail[top_w["cluster_id"]] = tail.get(top_w["cluster_id"], 0) + rest
-    new_order = [{"cluster_id": w["cluster_id"],
-                  "name": w["name"] or (cand.get(w["cluster_id"]) or [{}])[0].get("cluster"),
-                  "quantity": tail[w["cluster_id"]], "ads": w["ads"]} for w in wants if w["cluster_id"] in tail]
-    no_sales = [{"cluster_id": w["cluster_id"], "name": w["name"], "need_left": need_left[w["cluster_id"]],
-                 "ads": w["ads"]} for w in wants if w["cluster_id"] not in selling and need_left[w["cluster_id"]]]
-    used = {str(x.row["supply_id"]) for x in best}
-    leftovers = sorted((r for r in free if r.get("started") and str(r["supply_id"]) not in used),
-                       key=lambda r: (_slot_key(r.get("timeslot_from")), str(r["order_id"]), str(r["supply_id"])))
-    result = {"clusters": out, "missing": missing, "taken_units": taken,
-              "need_units": sum(w["need"] for w in wants), "left_for_new_order": left,
-              "new_order": new_order, "no_sales": no_sales, "sales_checked": sales_checked,
-              "from_started_orders": sum(x.st for x in best), "started_leftovers_not_taken": leftovers,
-              "orders": sorted({x.row["order_id"] for x in best}),
-              "slots": sorted({x.row.get("timeslot_from") for x in best}, key=lambda v: (_slot_key(v), str(v))),
-              "proven": nodes <= node_limit, "repack": _repacks([x.row for x in best]), "held_for_packing": held}
-    if budget is not None:
-        result.update({"total": budget, "over_total": over_total, "exact": taken == budget})
-    return result
+    return (None if best is None else [(groups[x.gi], x) for x in best]), nodes
 
 
 def main():
@@ -656,4 +700,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Windows пишет в кодовой странице консоли (cp1251), и «→» роняет скрипт (отчёт 10.11.2026): всегда UTF-8.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     main()

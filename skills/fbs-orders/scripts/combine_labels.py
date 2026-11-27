@@ -12,6 +12,7 @@ PDF FBS-этикеток — ответ `postings_fbs_labels_download`, сохр
 (--limit 1), рендер и пробная печать с проверкой QR, массово — после «да».
 """
 import argparse
+import sys
 
 from pypdf import PdfReader, PdfWriter, PageObject, Transformation
 
@@ -55,4 +56,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # Windows пишет в кодовой странице консоли (cp1251), и «→» роняет скрипт (отчёт 10.11.2026): всегда UTF-8.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     main()
