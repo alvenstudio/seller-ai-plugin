@@ -59,6 +59,15 @@ python3 scripts/seller_ai.py login                    # MCP нет и не бу�
 - В пути бывают пробелы: в shell — функция `sa() { python3 "<папка навыка>/scripts/seller_ai.py" "$@"; }`, в Python —
   `sys.path.insert(0, "<папка навыка>/scripts"); import seller_ai`.
 
+## Прибыль и сверка за календарный месяц
+
+```bash
+python3 scripts/seller_ai.py finance month 2026-11 --store ID --select summary.profit
+python3 scripts/seller_ai.py finance month 2026-11 --store ID --select quality.monthly_realization
+```
+
+Команда запрашивает `economics_profit_get` за все схемы, с первого по последний день месяца. Без `--select` возвращает полный P&L. За открытый месяц сверка документов ещё недоступна.
+
 ## Найти инструмент
 
 `tools ТЕКСТ` — инструменты этого входа с пометкой `[r]` чтение, `[w]` команда, `[!]` необратимая. Описания английские:

@@ -230,7 +230,7 @@ def build_slides(rep):
 <p class="kicker">Что происходит с каждым рублём</p>
 <h2>До вас доходит<br><span class="chip">{_share(tot["accrued"], sales)}%</span></h2>
 <div class="steps">
-  <div class="step"><div><div class="l">Реализация</div><div class="s">заплатили покупатели, включая баллы Ozon, за вычетом возвратов</div></div><div class="v">{n(sales)}</div></div>
+  <div class="step"><div><div class="l">Реализация</div><div class="s">оплата покупателей, исторические баллы и программы партнёров за вычетом возвратов</div></div><div class="v">{n(sales)}</div></div>
   <div class="step"><div><div class="l">Вознаграждение Ozon</div><div class="s">{_share(tot["commission"], sales)}% от реализации</div></div><div class="v neg">{n(tot["commission"])}</div></div>
   <div class="step"><div><div class="l">Услуги Ozon</div><div class="s">{len(rep["services"]["detail"])} видов начислений</div></div><div class="v neg">{n(tot["services"])}</div></div>
   <div class="step dark"><div><div class="l">Начислено Ozon</div><div class="s">{e(accrued_note)}</div></div><div class="v">{n(tot["accrued"])}</div></div>

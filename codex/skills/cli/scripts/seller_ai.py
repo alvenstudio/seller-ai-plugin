@@ -2,6 +2,7 @@
 """Seller AI из терминала: клиент MCP-сервера Seller AI. Те же инструменты, права и проверки, что видит агент через MCP,
 но вызов идёт из shell или скрипта, и печатается только ответ или его часть. Когда брать его вместо MCP — SKILL.md.
 
+    python3 seller_ai.py finance month YYYY-MM --store ID   прибыль за месяц и сверка с реализацией
     python3 seller_ai.py login --code sal_…       вход по коду из подключения MCP (cli_codes_create): без браузера
     python3 seller_ai.py login [--token]          вход: браузер (OAuth, как у MCP) или токен «sai_…» со stdin
     python3 seller_ai.py status                   кто вошёл, какие магазины (токен не печатается)
@@ -48,6 +49,7 @@ seller_ai.outcome(ответ) — итог команды; sa.warnings — пр�
 from __future__ import annotations
 
 import base64
+import calendar
 import datetime
 import getpass
 import hashlib
@@ -1475,13 +1477,27 @@ def cmd_jobs(client, opts, rest):
     raise UsageError(usage)
 
 
+def cmd_finance(client, opts, rest):
+    if len(rest) != 2 or rest[0] != "month" or not re.fullmatch(r"[0-9]{4}-[0-9]{2}", rest[1]):
+        raise UsageError("finance month YYYY-MM [--store ID]")
+    try:
+        start = datetime.date.fromisoformat(rest[1] + "-01")
+    except ValueError:
+        raise UsageError("finance month: нужен календарный месяц в формате YYYY-MM")
+    end = start.replace(day=calendar.monthrange(start.year, start.month)[1])
+    args = [f"from={start}", f"to={end}", "group=month", "scheme=all"]
+    if opts.get("store"):
+        args.append("store_id=" + opts["store"])
+    return cmd_call(client, opts, "economics_profit_get", args)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     client = None
     try:
         opts, rest = _options(argv)
         if not rest or opts.get("help") or opts.get("h"):
-            if rest and rest[0] not in ("help", "tools", "login", "logout", "status", "batch", "call", "jobs"):
+            if rest and rest[0] not in ("help", "tools", "login", "logout", "status", "batch", "call", "jobs", "finance"):
                 rest = ["help", rest[0]]
             else:
                 _write(sys.stdout, __doc__)
@@ -1501,6 +1517,8 @@ def main(argv=None):
             return cmd_help(client, opts, rest)
         if command == "batch":
             return cmd_batch(client, opts, rest)
+        if command == "finance":
+            return cmd_finance(client, opts, rest)
         if command == "jobs":
             return cmd_jobs(client, opts, rest)
         if command == "call":
