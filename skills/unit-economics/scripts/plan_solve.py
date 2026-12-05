@@ -292,9 +292,6 @@ def main(argv=None):
     except ValueError as exc:
         sys.stderr.write(f"{exc}\n")
         return 2
-    if str(formula.get("version")) == "5":
-        sys.stderr.write("Сценарий v5 использует историческую оценку баллов по ставке комиссии. "
-                         "Для условий с декабря 2026 года сверяйте результат с фактом по начислениям.\n")
     if args.json:
         json.dump(out, sys.stdout, ensure_ascii=False, indent=2)
         sys.stdout.write("\n")

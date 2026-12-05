@@ -350,9 +350,6 @@ def main(argv=None):
         tariffs, shares)
     result = {"formula_version": formula.get("version"), "inputs": inputs, "sources": sources,
               "computed": compute(formula, inputs), "logistics": logistics, "missing": missing}
-    if str(formula.get("version")) == "5":
-        sys.stderr.write("Сценарий v5 использует историческую оценку баллов по ставке комиссии. "
-                         "Для условий с декабря 2026 года сверяйте результат с фактом по начислениям.\n")
     if args.json:
         json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
         sys.stdout.write("\n")
