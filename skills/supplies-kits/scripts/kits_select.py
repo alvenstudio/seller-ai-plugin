@@ -131,20 +131,73 @@ def rows_from_orders(order_pages, sku, now=None, dropoff_ids=None):
 MAX_BOXES, MAX_PALLETS = 30, 40  # мест в поставку, больше Ozon не примет
 
 
+def _boxes_match_size(box_units, size):
+    """Коробки поставки совпадают с укладкой на руках `size`: нет коробок больше `size` и не больше одной неполной."""
+    return size <= 0 or (all(u <= size for u in box_units) and sum(1 for u in box_units if u < size) <= 1)
+
+
+def _nearest_sums(quantities, target, base=0):
+    """Ближайшие достижимые суммы целых поставок ниже и выше `base + target` (если `target` недостижим или неточён)."""
+    qs = [int(v) for v in quantities if int(v) > 0]
+    if not qs or target <= 0:
+        return None, None
+    g = 0
+    for v in qs:
+        g = math.gcd(g, v)
+    limit = min(sum(qs), target + max(qs))
+    cap = limit // g
+    if cap > 200000:
+        return None, None
+    reach, mask = 1, (1 << (cap + 1)) - 1
+    for v in qs:
+        reach = (reach | (reach << (v // g))) & mask
+    t_below = (target - 1) // g
+    low_bits = reach & ((1 << (t_below + 1)) - 1)
+    if base == 0:
+        low_bits &= ~1
+    below = base + (low_bits.bit_length() - 1) * g if low_bits else None
+    t_above = target // g + 1
+    hi_bits = reach >> t_above
+    above = base + (t_above + (hi_bits & -hi_bits).bit_length() - 1) * g if hi_bits else None
+    return below, above
+
+
 def _repack(row, packing):
     """Как везти поставку `row`, если упаковка товара на руках (`packing`: {"type": "BOX" | "PALLET", "box_size",
-    "pallet_size"}) другого типа, чем её места; None — тот же тип или упаковка не названа. Владелец, 09.11.2026:
-    предложить везти часть палетой, а часть коробками, — у пользователя коробки, а поставка подана палетой, — собрать
-    коробки на палету (`boxes_to_pallet`, `boxes_per_pallet` — своих коробок на каждую палету, None — не делится); у
-    него палеты, а поставка подана коробками, — разобрать палету на коробки (`pallet_to_boxes`). Состав Super-поставки
-    не меняют, а места — можно: тип мест Super не снимает (09.11.2026, тестовая заявка: коробка → палета → коробка), и
-    `redeclare` — места той же поставки под упаковку на руках, если они в пределах Ozon (30 коробок, 40 палет), иначе
+    "pallet_size"}) другого типа или другой укладки коробок, чем её места; None — совпадает или упаковка не названа.
+    Владелец, 09.11.2026 и 08.12.2026: предложить везти часть палетой, а часть коробками (`boxes_to_pallet`,
+    `boxes_per_pallet` — своих коробок на каждую палету, None — не делится), разобрать палету на коробки
+    (`pallet_to_boxes`) либо переупаковать в коробки другой фасовки (`repack_boxes`, например по 20 шт. вместо 12 шт.).
+    Состав Super-поставки не меняют, а места — можно: тип и раскладка мест Super не снимают (09.11.2026), и `redeclare`
+    — места той же поставки под упаковку на руках, если они в пределах Ozon (30 коробок, 40 палет), иначе
     `redeclare_blocked` с причиной."""
     kind = (packing or {}).get("type")
-    if kind not in ("BOX", "PALLET") or row.get("place_type") == kind:
+    if kind not in ("BOX", "PALLET"):
         return None
-    other = "PALLET" if kind == "BOX" else "BOX"
     places = row.get("places") or []
+    if row.get("place_type") == kind:
+        if kind != "BOX":
+            return None
+        size = int((packing or {}).get("box_size") or 0)
+        box_units = sorted((p["units"] for p in places if p["type"] == "BOX"), reverse=True)
+        if not box_units or _boxes_match_size(box_units, size):
+            return None
+        diff = [u for u in box_units if u != size]
+        kept_units = [u for u in box_units if u == size]
+        total_units = sum(box_units)
+        out = {"action": "repack_boxes", "places": len(diff), "units": sum(diff),
+               "units_per_place": sorted(set(diff)), "target_box_size": size, "redeclare": None}
+        if kept_units:
+            out.update({"kept_type": "BOX", "kept_places": len(kept_units), "kept_units": sum(kept_units),
+                        "kept_units_per_place": [size]})
+        if total_units % size:
+            out["redeclare_blocked"] = f"количество {total_units} не делится на коробки по {size}"
+        elif total_units // size > MAX_BOXES:
+            out["redeclare_blocked"] = f"{total_units // size} коробок — больше {MAX_BOXES} в поставку"
+        else:
+            out["redeclare"] = {"type": "BOX", "places": total_units // size, "units_per_place": size}
+        return out
+    other = "PALLET" if kind == "BOX" else "BOX"
     units = sorted((p["units"] for p in places if p["type"] == other), reverse=True)
     kept_units = sorted((p["units"] for p in places if p["type"] == kind), reverse=True)
     kept = len(kept_units)  # места на руках того же типа остаются как есть
@@ -159,13 +212,17 @@ def _repack(row, packing):
             out["redeclare_blocked"] = "размер коробки не назван"
             return out
         out["boxes_per_pallet"] = [u // size if u % size == 0 else None for u in units]
+        total_units = sum(units) + sum(kept_units)
+        kept_match = not kept or _boxes_match_size(kept_units, size)
         if any(u % size for u in units):
             out["redeclare_blocked"] = f"палета не делится на коробки по {size}"
-        elif kept + sum(units) // size > MAX_BOXES:
-            out["redeclare_blocked"] = f"{kept + sum(units) // size} коробок — больше {MAX_BOXES} в поставку"
+        elif not kept_match and total_units % size:
+            out["redeclare_blocked"] = f"количество {total_units} не делится на коробки по {size}"
         else:
-            total_boxes = kept + sum(units) // size
-            if not kept or all(u == size for u in kept_units):
+            total_boxes = (kept + sum(units) // size) if kept_match else (total_units // size)
+            if total_boxes > MAX_BOXES:
+                out["redeclare_blocked"] = f"{total_boxes} коробок — больше {MAX_BOXES} в поставку"
+            elif not kept_match or not kept or all(u == size for u in kept_units):
                 out["redeclare"] = {"type": "BOX", "places": total_boxes, "units_per_place": size}
             else:
                 out["redeclare"] = {"type": "BOX", "places": total_boxes,
@@ -488,7 +545,14 @@ def select(rows, target, allow_repeats=True, exclude=(), node_limit=300000, pack
         groups = [[(q[i], i, None if allow_repeats else cand_rows[i]["cluster_id"])] for i in range(n)]
         best, _, nodes = _search(groups, score, rem_target, prune, node_limit=node_limit)
         if not nodes:
-            raise KitError(f"Точной комбинации целых поставок на {target} шт нет")
+            hint = ""
+            if allow_repeats and not req_clusters:
+                below, above = _nearest_sums(q, rem_target, incl_sum)
+                parts = ([f"{below} (−{target - below})"] if below is not None else []) + (
+                    [f"{above} (+{above - target})"] if above is not None else [])
+                if parts:
+                    hint = f"; ближайшие достижимые суммы: {', '.join(parts)}"
+            raise KitError(f"Точной комбинации целых поставок на {target} шт нет{hint}")
         if best is None:
             if req_clusters and nodes <= node_limit:
                 raise KitError(f"Точной комбинации на {target} шт с обязательными кластерами нет")
@@ -713,7 +777,12 @@ def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None
               "proven": proven, "repack": _repacks(rows_taken), "held_for_packing": held,
               "packing_alternatives": packing_alts, "skipped_same_type": skipped_same_type}
     if budget is not None:
-        result.update({"total": budget, "over_total": over_total, "exact": taken == budget})
+        nearest_above = None
+        if taken < budget:
+            cand_qs = [int(r["quantity"]) for r in free if str(r["cluster_id"]) in seen]
+            _, nearest_above = _nearest_sums(cand_qs, budget - incl_sum, incl_sum)
+        result.update({"total": budget, "over_total": over_total, "exact": taken == budget,
+                       "nearest_above": nearest_above})
     return result
 
 
