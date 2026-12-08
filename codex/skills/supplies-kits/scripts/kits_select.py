@@ -4,16 +4,21 @@
     python3 kits_select.py rows    in.json  # {"sku", "orders": [ответы supplies_orders_get], "now": "…Z",
                                             #  "dropoff_ids": [точки отгрузки, откуда везут] | null} → кандидаты
     python3 kits_select.py select  in.json  # {"rows": [...], "target": 6000 | "targets": [6000, 3000],
-                                            #  "allow_repeats": true, "exclude_supply_ids": [...], "node_limit": 300000,
+                                            #  "allow_repeats": true, "exclude_supply_ids": [...],
+                                            #  "include_supply_ids": [...], "include_clusters": [...],
+                                            #  "need": [{"cluster_id", "name", "need", "ads"}] | null,
+                                            #  "node_limit": 300000,
                                             #  "packing": {"type": "BOX" | "PALLET", "box_size", "pallet_size"} | null,
                                             #  "allow_repack": true}
     python3 kits_select.py by_need in.json  # {"rows": [...], "need": [{"cluster_id", "name", "need", "ads"}],
-                                            #  "exclude_supply_ids": [...], "total": 1128 | null, "node_limit": 1000000,
+                                            #  "exclude_supply_ids": [...], "include_supply_ids": [...],
+                                            #  "include_clusters": [...], "total": 1128 | null, "node_limit": 1000000,
                                             #  "packing": {...} | null, "allow_repack": true}
                                             #  → кругами по поставке на кластер с непокрытой потребностью: больше
                                             #  покрыто (ровно total —
                                             #  лучше всего) → меньше поставок другого типа мест → больше штук начатых →
-                                            #  меньше заявок; остаток новой заявки — только в кластеры с продажами
+                                            #  меньше заявок; остаток новой заявки — только в кластеры с продажами;
+                                            #  `packing_alternatives` и `skipped_same_type` — пропущенные кластеры
 
 Атом — целая поставка (кластер) заявки: весь её товар и все её грузоместа, как их подали. `packing` — упаковка товара на
 руках: поставка с местами другого типа (у пользователя коробки, а подана палетой, или наоборот) получает `repack` — как
@@ -141,9 +146,13 @@ def _repack(row, packing):
     other = "PALLET" if kind == "BOX" else "BOX"
     places = row.get("places") or []
     units = sorted((p["units"] for p in places if p["type"] == other), reverse=True)
-    kept = sum(1 for p in places if p["type"] == kind)  # места на руках того же типа остаются как есть
+    kept_units = sorted((p["units"] for p in places if p["type"] == kind), reverse=True)
+    kept = len(kept_units)  # места на руках того же типа остаются как есть
     out = {"action": "boxes_to_pallet" if kind == "BOX" else "pallet_to_boxes", "places": len(units),
            "units": sum(units), "units_per_place": sorted(set(units)), "redeclare": None}
+    if kept:
+        out.update({"kept_type": kind, "kept_places": kept, "kept_units": sum(kept_units),
+                    "kept_units_per_place": sorted(set(kept_units))})
     if kind == "BOX":
         size = int((packing or {}).get("box_size") or 0)
         if size <= 0:
@@ -155,14 +164,20 @@ def _repack(row, packing):
         elif kept + sum(units) // size > MAX_BOXES:
             out["redeclare_blocked"] = f"{kept + sum(units) // size} коробок — больше {MAX_BOXES} в поставку"
         else:
-            out["redeclare"] = {"type": "BOX", "places": sum(units) // size, "units_per_place": size}
+            total_boxes = kept + sum(units) // size
+            if not kept or all(u == size for u in kept_units):
+                out["redeclare"] = {"type": "BOX", "places": total_boxes, "units_per_place": size}
+            else:
+                out["redeclare"] = {"type": "BOX", "places": total_boxes,
+                                    "units_per_place": sorted(set(kept_units) | {size})}
         return out
     size = int((packing or {}).get("pallet_size") or 0)
-    pallets = -(-sum(units) // size) if size > 0 else 1
-    if kept + pallets > MAX_PALLETS:
-        out["redeclare_blocked"] = f"{kept + pallets} палет — больше {MAX_PALLETS} в поставку"
+    total_units = sum(units) + sum(kept_units)
+    pallets = -(-total_units // size) if size > 0 else 1
+    if pallets > MAX_PALLETS:
+        out["redeclare_blocked"] = f"{pallets} палет — больше {MAX_PALLETS} в поставку"
     else:
-        out["redeclare"] = {"type": "PALLET", "places": pallets, "units": sum(units)}
+        out["redeclare"] = {"type": "PALLET", "places": pallets, "units": total_units}
     return out
 
 
@@ -181,6 +196,128 @@ def _free_rows(rows, exclude):
     taken_orders = {str(r["order_id"]) for r in rows if str(r["supply_id"]) in excl}
     return [dict(r, started=bool(r.get("started")) or str(r["order_id"]) in taken_orders)
             for r in rows if str(r["supply_id"]) not in excl and int(r["quantity"]) > 0]
+
+
+def _prepare(rows, exclude, packing, allow_repack, include_supply_ids=()):
+    """Свободные кандидаты с `repack`, разделённые на обязательные (`included`), доступные (`free`) и отложенные (`held`)."""
+    annotated = [dict(r, repack=_repack(r, packing)) for r in _free_rows(rows, exclude)]
+    orig_started = {str(r["supply_id"]) for r in annotated if r.get("started")}
+    incl_ids, seen_incl = [], set()
+    for x in include_supply_ids:
+        sx = str(x)
+        if sx and sx not in seen_incl:
+            seen_incl.add(sx)
+            incl_ids.append(sx)
+    by_sid = {str(r["supply_id"]): r for r in annotated}
+    missing_incl = [sid for sid in incl_ids if sid not in by_sid]
+    if missing_incl:
+        raise KitError(f"Включённая поставка не найдена среди свободных кандидатов: {', '.join(missing_incl)}")
+    included = [by_sid[sid] for sid in incl_ids]
+    free, held = [], []
+    for r in annotated:
+        if str(r["supply_id"]) in seen_incl:
+            continue
+        (held if r.get("repack") and not allow_repack else free).append(r)
+    return annotated, included, free, held, orig_started
+
+
+def _normalize_wants(need):
+    wants, seen = [], {}
+    for idx, n in enumerate(need or ()):
+        cid = str(n.get("cluster_id") or n.get("id") or "")
+        raw = n.get("need", n.get("quantity", n.get("recommended_supply")))
+        want = int(raw or 0)
+        if not cid or want <= 0:
+            continue
+        if cid in seen:  # кластер назван дважды — одна потребность
+            seen[cid]["need"] += want
+            continue
+        ads = n.get("ads")
+        seen[cid] = {"idx": idx, "cluster_id": cid, "name": n.get("name"), "need": want,
+                     "ads": None if ads is None else float(ads)}
+        wants.append(seen[cid])
+    return wants, seen
+
+
+def _alt_supply(r):
+    out = {"order_id": r["order_id"], "order_number": r.get("order_number"), "supply_id": r["supply_id"],
+           "quantity": int(r["quantity"]), "place_type": r.get("place_type"), "places": r.get("places"),
+           "started": bool(r.get("started")), "timeslot_from": r.get("timeslot_from"),
+           "timeslot_local": r.get("timeslot_local"), "needs_timeslot": r.get("needs_timeslot")}
+    if r.get("repack"):
+        out["repack"] = r["repack"]
+    return out
+
+
+def _alt_sort_key(r):
+    return (not r.get("started"), _slot_key(r.get("timeslot_from")), -int(r["quantity"]),
+            str(r["order_id"]), str(r["supply_id"]))
+
+
+def _need_gaps(annotated, picked, wants, budget, packing):
+    """Пропущенные и недобранные кластеры потребности: отдельно с поставками другого типа мест
+    (`packing_alternatives`) и с поставками подходящей фасовки (`skipped_same_type`)."""
+    picked_ids = {str(r["supply_id"]) for r in picked}
+    taken_by_cid = {}
+    for r in picked:
+        cid = str(r["cluster_id"])
+        taken_by_cid[cid] = taken_by_cid.get(cid, 0) + int(r["quantity"])
+    by_cid = {}
+    for r in annotated:
+        if str(r["supply_id"]) not in picked_ids:
+            by_cid.setdefault(str(r["cluster_id"]), []).append(r)
+    has_pack = (packing or {}).get("type") in ("BOX", "PALLET")
+    want_idx = {w["cluster_id"]: w["idx"] for w in wants}
+    packing_alts, same_type_skips = [], []
+    for w in wants:
+        cid = w["cluster_id"]
+        taken_c = taken_by_cid.get(cid, 0)
+        short_c = max(0, w["need"] - taken_c)
+        if short_c <= 0:
+            continue
+        unused_c = [r for r in by_cid.get(cid, ()) if budget is None or int(r["quantity"]) <= budget]
+        same = sorted((r for r in unused_c if not r.get("repack")), key=_alt_sort_key)
+        other = sorted((r for r in unused_c if r.get("repack")), key=_alt_sort_key)
+        if same:
+            same_type_skips.append({
+                "cluster_id": cid, "name": w["name"] or same[0].get("cluster"),
+                "need": w["need"], "ads": w["ads"], "taken": taken_c, "short": short_c,
+                "supplies": [_alt_supply(r) for r in same],
+            })
+        if has_pack and other:
+            same_avail = sum(int(r["quantity"]) for r in same)
+            if same_avail < short_c:
+                packing_alts.append({
+                    "cluster_id": cid, "name": w["name"] or other[0].get("cluster"),
+                    "need": w["need"], "ads": w["ads"], "taken": taken_c, "short": short_c,
+                    "same_type_available": same_avail, "supplies": [_alt_supply(r) for r in other],
+                })
+    same_type_skips.sort(key=lambda x: (-(x["ads"] or 0), -x["short"], want_idx[x["cluster_id"]]))
+    packing_alts.sort(key=lambda x: (-(x["ads"] or 0), -x["short"], want_idx[x["cluster_id"]]))
+    return packing_alts, same_type_skips
+
+
+def _select_packing_alts(annotated, picked, target, packing):
+    """Без таблицы потребности (`select` без `need`): невыбранные кластеры, где есть только поставки другого типа."""
+    if (packing or {}).get("type") not in ("BOX", "PALLET"):
+        return []
+    picked_ids = {str(r["supply_id"]) for r in picked}
+    picked_clusters = {str(r["cluster_id"]) for r in picked}
+    by_cid = {}
+    for r in annotated:
+        if str(r["supply_id"]) not in picked_ids:
+            by_cid.setdefault(str(r["cluster_id"]), []).append(r)
+    out = []
+    for cid in sorted(by_cid):
+        if cid in picked_clusters:
+            continue
+        unused_c = [r for r in by_cid[cid] if int(r["quantity"]) <= target]
+        same = [r for r in unused_c if not r.get("repack")]
+        other = sorted((r for r in unused_c if r.get("repack")), key=_alt_sort_key)
+        if other and not same:
+            out.append({"cluster_id": cid, "name": other[0].get("cluster"),
+                        "supplies": [_alt_supply(r) for r in other]})
+    return out
 
 
 def _search(groups, score, target=None, prune=None, arrange=None, node_limit=300000):
@@ -215,7 +352,7 @@ def _search(groups, score, target=None, prune=None, arrange=None, node_limit=300
             return
         if (remaining == 0) if target is not None else (g == n):
             s = score(chosen)
-            if best_score is None or s > best_score:
+            if s is not None and (best_score is None or s > best_score):
                 best, best_score = list(chosen), s
             return
         if g == n or (reach is not None and not (reach[g] >> remaining) & 1):
@@ -242,67 +379,142 @@ def _search(groups, score, target=None, prune=None, arrange=None, node_limit=300
     return best, best_score, nodes
 
 
-def select(rows, target, allow_repeats=True, exclude=(), node_limit=300000, packing=None, allow_repack=True):
+def select(rows, target, allow_repeats=True, exclude=(), node_limit=300000, packing=None, allow_repack=True,
+           include_supply_ids=(), include_clusters=(), need=None):
     if isinstance(target, bool) or not isinstance(target, int) or target <= 0:
         raise KitError("Нужно целое количество больше нуля")
-    rows, held = _packed(_free_rows(rows, exclude), packing, allow_repack)
-    if not rows:
-        raise KitError("Нет свободных подходящих поставок")
-    # Поставки своего типа мест и ранний слот — первыми (без слота — в конце): последний разрыв ничьей берёт поставки
-    # с меньшими номерами строк.
-    rows.sort(key=lambda r: (bool(r.get("repack")), not r.get("started"), _slot_key(r.get("timeslot_from")),
-                             str(r["order_id"]), -int(r["quantity"]), str(r["supply_id"])))
-    q = [int(r["quantity"]) for r in rows]
-    rep = [1 if r.get("repack") else 0 for r in rows]
-    n = len(rows)
-    started_orders = {}
-    for i, r in enumerate(rows):
-        if r.get("started"):
-            started_orders.setdefault(str(r["order_id"]), []).append(i)
+    annotated, included, rows, held, orig_started = _prepare(rows, exclude, packing, allow_repack, include_supply_ids)
+    by_sid = {str(r["supply_id"]): r for r in annotated}
+    incl_sum = sum(int(r["quantity"]) for r in included)
+    if incl_sum > target:
+        raise KitError(f"Сумма включённых поставок ({incl_sum}) больше target ({target})")
+    incl_clusters = [str(r["cluster_id"]) for r in included]
+    if not allow_repeats and len(incl_clusters) != len(set(incl_clusters)):
+        raise KitError("Включённые поставки повторяют кластер при allow_repeats=false")
+    incl_cset = set(incl_clusters)
+    req_clusters = {str(c) for c in include_clusters if str(c)} - incl_cset
+    if incl_sum == target:
+        if req_clusters:
+            raise KitError(f"Обязательные кластеры не помещаются в target ({target})")
+        picked, proven = list(included), True
+    else:
+        incl_orders = {str(r["order_id"]) for r in included}
+        cand_rows = [dict(r, started=bool(r.get("started")) or str(r["order_id"]) in incl_orders)
+                     for r in rows if allow_repeats or str(r["cluster_id"]) not in incl_cset]
+        if not cand_rows:
+            raise KitError("Нет свободных подходящих поставок")
+        if req_clusters:
+            cand_cids = {str(r["cluster_id"]) for r in cand_rows}
+            missing_req = sorted(c for c in req_clusters if c not in cand_cids)
+            if missing_req:
+                raise KitError(f"Нет подходящих свободных поставок для обязательного кластера: {', '.join(missing_req)}")
+        # Поставки своего типа мест и ранний слот — первыми (без слота — в конце): последний разрыв ничьей берёт поставки
+        # с меньшими номерами строк. При обязательных кластерах их строки идут в переборе первыми, сохраняя тот же ранг.
+        cand_rows.sort(key=lambda r: (bool(r.get("repack")), not r.get("started"), _slot_key(r.get("timeslot_from")),
+                                      str(r["order_id"]), -int(r["quantity"]), str(r["supply_id"])))
+        rank_by_sid = {str(r["supply_id"]): idx for idx, r in enumerate(cand_rows)}
+        if req_clusters:
+            cand_rows.sort(key=lambda r: (0 if str(r["cluster_id"]) in req_clusters else 1,
+                                          rank_by_sid[str(r["supply_id"])]))
+        orig_rank = [rank_by_sid[str(r["supply_id"])] for r in cand_rows]
+        q = [int(r["quantity"]) for r in cand_rows]
+        rep = [1 if r.get("repack") else 0 for r in cand_rows]
+        n = len(cand_rows)
+        rem_target = target - incl_sum
+        started_orders = {}
+        for i, r in enumerate(cand_rows):
+            if r.get("started"):
+                started_orders.setdefault(str(r["order_id"]), []).append(i)
+        req_list = sorted(req_clusters)
+        req_bit = {c: 1 << idx for idx, c in enumerate(req_list)}
+        full_req = (1 << len(req_list)) - 1
+        row_req = [req_bit.get(str(r["cluster_id"]), 0) for r in cand_rows]
+        avail_req = [0] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            avail_req[i] = avail_req[i + 1] | row_req[i]
+        inf = rem_target + 1
+        min_req_q = [[inf] * (n + 1) for _ in req_list]
+        for idx, c in enumerate(req_list):
+            arr = min_req_q[idx]
+            for i in range(n - 1, -1, -1):
+                arr[i] = min(arr[i + 1], q[i]) if str(cand_rows[i]["cluster_id"]) == c else arr[i + 1]
 
-    def score(chosen):
-        ids = set(chosen)
-        completed = sum(1 for ix in started_orders.values() if all(i in ids for i in ix))
-        units_started = sum(q[i] for i in chosen if rows[i].get("started"))
-        clusters = len({rows[i]["cluster_id"] for i in chosen})
-        new_orders = len({rows[i]["order_id"] for i in chosen if not rows[i].get("started")})
-        return (-sum(rep[i] for i in chosen), completed, units_started, clusters, -new_orders, -len(chosen),
-                -sum(chosen))
+        def score(chosen):
+            if full_req:
+                have = 0
+                for k in chosen:
+                    have |= row_req[k]
+                if have != full_req:
+                    return None
+            ids = set(chosen)
+            completed = sum(1 for ix in started_orders.values() if all(i in ids for i in ix))
+            units_started = sum(q[i] for i in chosen if cand_rows[i].get("started"))
+            clusters = len({cand_rows[i]["cluster_id"] for i in chosen} | incl_cset)
+            new_orders = len({cand_rows[i]["order_id"] for i in chosen if not cand_rows[i].get("started")})
+            return (-sum(rep[i] for i in chosen), completed, units_started, clusters, -new_orders, -len(chosen),
+                    -sum(orig_rank[i] for i in chosen))
 
-    started_left = [0] * (n + 1)
-    for i in range(n - 1, -1, -1):
-        started_left[i] = started_left[i + 1] + (q[i] if rows[i].get("started") else 0)
+        started_left = [0] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            started_left[i] = started_left[i + 1] + (q[i] if cand_rows[i].get("started") else 0)
 
-    def prune(i, chosen, remaining, best_score):
-        if best_score is None:
-            return False
-        repacked = -sum(rep[k] for k in chosen)  # больше поставок другого типа набор уже не станет меньше
-        if repacked != best_score[0]:
-            return repacked < best_score[0]
-        if best_score[1] != len(started_orders):
-            return False
-        # все начатые взяты до конца — штук начатых больше не набрать
-        done = sum(q[k] for k in chosen if rows[k].get("started"))
-        return done + min(remaining, started_left[i]) < best_score[2]
+        def prune(i, chosen, remaining, best_score):
+            if full_req:
+                have = 0
+                for k in chosen:
+                    have |= row_req[k]
+                if (have | avail_req[i]) != full_req:
+                    return True
+                miss = full_req ^ have
+                if miss:
+                    need_min = 0
+                    for idx in range(len(req_list)):
+                        if (miss >> idx) & 1:
+                            need_min += min_req_q[idx][i]
+                            if need_min > remaining:
+                                return True
+            if best_score is None:
+                return False
+            repacked = -sum(rep[k] for k in chosen)  # больше поставок другого типа набор уже не станет меньше
+            if repacked != best_score[0]:
+                return repacked < best_score[0]
+            if best_score[1] != len(started_orders):
+                return False
+            # все начатые взяты до конца — штук начатых больше не набрать
+            done = sum(q[k] for k in chosen if cand_rows[k].get("started"))
+            return done + min(remaining, started_left[i]) < best_score[2]
 
-    # Группа — одна поставка; без повторов ключ — кластер.
-    groups = [[(q[i], i, None if allow_repeats else rows[i]["cluster_id"])] for i in range(n)]
-    best, _, nodes = _search(groups, score, target, prune, node_limit=node_limit)
-    if not nodes:
-        raise KitError(f"Точной комбинации целых поставок на {target} шт нет")
-    if best is None:
-        raise KitError(f"Точной комбинации на {target} шт без повторов кластеров нет" if not allow_repeats
-                       else f"Точной комбинации на {target} шт не найдено за {node_limit} шагов")
-    picked = [rows[i] for i in best]
+        # Группа — одна поставка; без повторов ключ — кластер.
+        groups = [[(q[i], i, None if allow_repeats else cand_rows[i]["cluster_id"])] for i in range(n)]
+        best, _, nodes = _search(groups, score, rem_target, prune, node_limit=node_limit)
+        if not nodes:
+            raise KitError(f"Точной комбинации целых поставок на {target} шт нет")
+        if best is None:
+            if req_clusters and nodes <= node_limit:
+                raise KitError(f"Точной комбинации на {target} шт с обязательными кластерами нет")
+            raise KitError(f"Точной комбинации на {target} шт без повторов кластеров нет" if not allow_repeats
+                           else f"Точной комбинации на {target} шт не найдено за {node_limit} шагов")
+        picked = list(included) + [by_sid[str(cand_rows[i]["supply_id"])] for i in best]
+        proven = nodes <= node_limit
     assert sum(int(r["quantity"]) for r in picked) == target
-    from_started = sum(int(r["quantity"]) for r in picked if r.get("started"))
-    leftovers = [r for r in rows if r.get("started") and r not in picked]
-    return {"target": target, "proven": nodes <= node_limit, "supplies": picked,
+    picked_ids = {str(r["supply_id"]) for r in picked}
+    touched = {str(r["order_id"]) for r in included}
+    from_started = sum(int(r["quantity"]) for r in picked if str(r["supply_id"]) in orig_started)
+    leftovers = [r for r in rows if (str(r["supply_id"]) in orig_started or str(r["order_id"]) in touched)
+                 and str(r["supply_id"]) not in picked_ids]
+    wants, _ = _normalize_wants(need)
+    if wants:
+        packing_alts, skipped_same_type = _need_gaps(annotated, picked, wants, target, packing)
+    else:
+        packing_alts, skipped_same_type = _select_packing_alts(annotated, picked, target, packing), []
+    return {"target": target, "proven": proven, "supplies": picked,
             "from_started_orders": from_started, "from_other_orders": target - from_started,
             "clusters": len({r["cluster_id"] for r in picked}),
             "repeated_clusters": len(picked) - len({r["cluster_id"] for r in picked}),
             "orders": sorted({r["order_id"] for r in picked}),
-            "started_leftovers_not_taken": leftovers, "repack": _repacks(picked), "held_for_packing": held}
+            "slots": sorted({r.get("timeslot_from") for r in picked}, key=lambda v: (_slot_key(v), str(v))),
+            "started_leftovers_not_taken": leftovers, "repack": _repacks(picked), "held_for_packing": held,
+            "packing_alternatives": packing_alts, "skipped_same_type": skipped_same_type}
 
 
 def _repacks(picked):
@@ -339,7 +551,8 @@ def select_many(rows, targets, allow_repeats=True, exclude=(), node_limit=300000
 _Opt = namedtuple("_Opt", "q st order units days cov gi row rep")
 
 
-def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None, allow_repack=True):
+def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None, allow_repack=True,
+            include_supply_ids=(), include_clusters=()):
     """Целые поставки по потребности кластеров; что не покрыто готовыми поставками — остаток новой заявкой.
 
     Подбор идёт кругами. Круг берёт не больше одной поставки на кластер, у которого потребность ещё не покрыта, по
@@ -372,41 +585,64 @@ def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None
     продаж не проверить: `sales_checked: false`, остаток — по непокрытой потребности всех кластеров.
     `started_leftovers_not_taken` — невзятые поставки начатых заявок и заявок, взятых подбором частично (назвать
     пользователю); `from_started_orders` — штук из заявок, начатых до подбора; `repack` — взятые
-    поставки другого типа мест, как их везти; `held_for_packing` — такие поставки, не взятые без `allow_repack`."""
-    free, held = _packed(_free_rows(rows, exclude), packing, allow_repack)
+    поставки другого типа мест, как их везти; `held_for_packing` — такие поставки, не взятые без `allow_repack`;
+    `packing_alternatives` — пропущенные или недобранные кластеры, где есть поставки другого типа мест;
+    `skipped_same_type` — пропущенные или недобранные кластеры с готовыми поставками подходящей фасовки."""
+    annotated, included, free, held, orig_started = _prepare(rows, exclude, packing, allow_repack, include_supply_ids)
     budget = None if total is None else int(total)
     if budget is not None and budget < 0:
         raise KitError("total — целое число не меньше нуля")
-    wants, seen = [], {}
-    for idx, n in enumerate(need):
-        cid = str(n.get("cluster_id") or n.get("id") or "")
-        raw = n.get("need", n.get("quantity", n.get("recommended_supply")))
-        want = int(raw or 0)
-        if not cid or want <= 0:
-            continue
-        if cid in seen:  # кластер назван дважды — одна потребность
-            seen[cid]["need"] += want
-            continue
-        ads = n.get("ads")
-        seen[cid] = {"idx": idx, "cluster_id": cid, "name": n.get("name"), "need": want,
-                     "ads": None if ads is None else float(ads)}
-        wants.append(seen[cid])
-    orig_started = {str(r["supply_id"]) for r in free if r.get("started")}
+    wants, seen = _normalize_wants(need)
+    incl_sum = sum(int(r["quantity"]) for r in included)
+    if budget is not None and incl_sum > budget:
+        raise KitError(f"Сумма включённых поставок ({incl_sum}) больше total ({budget})")
     picked, used, touched, got, proven = [], set(), set(), {}, True  # picked — [(кластер, _Opt)] всех кругов
+    for r in included:
+        cid = str(r["cluster_id"])
+        w = seen.get(cid)
+        if w is None:
+            w = {"idx": len(wants), "cluster_id": cid, "name": r.get("cluster"), "need": 0, "ads": None}
+            seen[cid] = w
+            wants.append(w)
+        q = int(r["quantity"])
+        rem_need = max(0, w["need"] - got.get(cid, 0))
+        sells = (w["ads"] or 0) > 0
+        over = max(0, q - rem_need)
+        opt = _Opt(q, q if str(r["supply_id"]) in orig_started else 0, str(r["order_id"]),
+                   0 if sells else over, round(over * 1e6 / w["ads"]) if sells else 0,
+                   min(q, rem_need), -1, r, 1 if r.get("repack") else 0)
+        picked.append((w, opt))
+        used.add(str(r["supply_id"]))
+        touched.add(str(r["order_id"]))
+        got[cid] = got.get(cid, 0) + q
+    req_clusters = {str(c) for c in include_clusters if str(c)} - set(got)
+    if req_clusters:
+        free_cids = {str(r["cluster_id"]) for r in free}
+        missing_need = sorted(c for c in req_clusters if c not in seen)
+        if missing_need:
+            raise KitError(f"Обязательного кластера нет в потребности: {', '.join(missing_need)}")
+        missing_cand = sorted(c for c in req_clusters if c not in free_cids)
+        if missing_cand:
+            raise KitError(f"Нет подходящих свободных поставок для обязательного кластера: {', '.join(missing_cand)}")
     while True:
         left = None if budget is None else budget - sum(x.q for _, x in picked)
         if left == 0:
+            if any(got.get(c, 0) == 0 for c in req_clusters):
+                raise KitError("Обязательные кластеры не помещаются в total")
             break
         round_wants = [dict(w, need=w["need"] - got.get(w["cluster_id"], 0)) for w in wants
                        if w["need"] > got.get(w["cluster_id"], 0)]
         # Заявка, поставку которой уже взяли, — начатая: следующий круг сначала добирает её, а не начинает новую.
         round_rows = [dict(r, started=bool(r.get("started")) or str(r["order_id"]) in touched)
                       for r in free if str(r["supply_id"]) not in used]
+        round_req = [c for c in req_clusters if got.get(c, 0) == 0]
         if not round_wants or not round_rows:
+            if round_req:
+                raise KitError("Обязательные кластеры не помещаются в total")
             break
-        best, nodes = _by_need_round(round_rows, round_wants, left, node_limit)
+        best, nodes = _by_need_round(round_rows, round_wants, left, node_limit, round_req)
         proven = proven and nodes <= node_limit
-        if best is None and not picked:
+        if best is None and len(picked) == len(included):
             raise KitError(f"Подбор по потребности не уложился в {node_limit} шагов")
         if not best:
             break
@@ -416,7 +652,7 @@ def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None
             touched.add(x.order)
             got[w["cluster_id"]] = got.get(w["cluster_id"], 0) + x.q
     cand = {}
-    for r in free:
+    for r in included + free:
         cand.setdefault(str(r["cluster_id"]), []).append(r)
     by_cluster = {}
     for w, x in picked:
@@ -467,26 +703,29 @@ def by_need(rows, need, exclude=(), total=None, node_limit=1000000, packing=None
     leftovers = sorted((r for r in free if (str(r["supply_id"]) in orig_started or str(r["order_id"]) in touched)
                         and str(r["supply_id"]) not in used),
                        key=lambda r: (_slot_key(r.get("timeslot_from")), str(r["order_id"]), str(r["supply_id"])))
+    packing_alts, skipped_same_type = _need_gaps(annotated, rows_taken, wants, budget, packing)
     result = {"clusters": out, "missing": missing, "taken_units": taken,
               "need_units": sum(w["need"] for w in wants), "left_for_new_order": left,
               "new_order": new_order, "no_sales": no_sales, "sales_checked": sales_checked,
               "from_started_orders": sum(x.q for _, x in picked if str(x.row["supply_id"]) in orig_started), "started_leftovers_not_taken": leftovers,
               "orders": sorted({r["order_id"] for r in rows_taken}),
               "slots": sorted({r.get("timeslot_from") for r in rows_taken}, key=lambda v: (_slot_key(v), str(v))),
-              "proven": proven, "repack": _repacks(rows_taken), "held_for_packing": held}
+              "proven": proven, "repack": _repacks(rows_taken), "held_for_packing": held,
+              "packing_alternatives": packing_alts, "skipped_same_type": skipped_same_type}
     if budget is not None:
         result.update({"total": budget, "over_total": over_total, "exact": taken == budget})
     return result
 
 
-def _by_need_round(free, wants, budget, node_limit):
+def _by_need_round(free, wants, budget, node_limit, required_clusters=()):
     """Один круг `by_need`: не больше одной поставки на кластер `wants` (их `need` — ещё не покрытое), взятое
-    не больше `budget` (None — без предела). → ([(кластер, _Opt)] или None — перебор не нашёл ни одного
-    подбора, шагов)."""
+    не больше `budget` (None — без предела). Кластеры из `required_clusters` берутся обязательно. → ([(кластер, _Opt)]
+    или None — перебор не нашёл ни одного подбора, шагов)."""
     cand = {}
     for r in free:
         cand.setdefault(str(r["cluster_id"]), []).append(r)
     groups = [w for w in wants if cand.get(w["cluster_id"])]
+    req_set = {str(c) for c in required_clusters if str(c)}
     slot_rank = {k: i for i, k in enumerate(sorted({_slot_key(r.get("timeslot_from")) for r in free}))}
     order_rank, spread = {}, {}  # место слота заявки (раньше — меньше); в скольких кластерах у заявки есть поставка
     for w in groups:
@@ -515,9 +754,12 @@ def _by_need_round(free, wants, budget, node_limit):
         o.sort(key=lambda x: (x.rep, -x.st, -spread[x.order], x.units, x.days, order_rank[x.order], x.order,
                               str(x.row["supply_id"])))
         opts.append(o)
-    # Перебор — с кластеров, где выбрать заявку не из чего (меньше разных заявок): раньше видно, сколько их нужно.
-    seq = sorted(range(len(groups)), key=lambda i: (len({x.order for x in opts[i]}), groups[i]["idx"]))
+    # Перебор — с обязательных кластеров и тех, где выбрать заявку не из чего; при равенстве выше спрос — раньше.
+    seq = sorted(range(len(groups)), key=lambda i: (0 if groups[i]["cluster_id"] in req_set else 1,
+                                                    len({x.order for x in opts[i]}),
+                                                    -(groups[i]["ads"] or 0), -groups[i]["need"], groups[i]["idx"]))
     groups, opts = [groups[i] for i in seq], [[x._replace(gi=g) for x in opts[i]] for g, i in enumerate(seq)]
+    is_req = [w["cluster_id"] in req_set for w in groups]
     n = len(groups)
 
     def ranks(orders):
@@ -538,11 +780,13 @@ def _by_need_round(free, wants, budget, node_limit):
 
     if budget is not None:
         reach, mask = 1, (1 << (budget + 1)) - 1
-        for o in opts:
-            r = reach
+        for g, o in enumerate(opts):
+            r = 0 if is_req[g] else reach
             for q in {x.q for x in o}:
                 r |= reach << q
             reach = r & mask
+        if reach == 0:
+            raise KitError("Обязательные кластеры не помещаются в total")
         target, step = reach.bit_length() - 1, 0  # больше всего штук, не больше total
         for o in opts:
             for x in o:
@@ -554,7 +798,8 @@ def _by_need_round(free, wants, budget, node_limit):
         dp = [None] * (n + 1)
         dp[n] = [(0, 0, 0)] + [None] * top
         for g in range(n - 1, -1, -1):
-            nxt, cur = dp[g + 1], list(dp[g + 1])
+            nxt = dp[g + 1]
+            cur = [None] * (top + 1) if is_req[g] else list(nxt)
             for x in opts[g]:
                 k = x.q // step
                 for s in range(k, top + 1):
@@ -568,7 +813,8 @@ def _by_need_round(free, wants, budget, node_limit):
         lex = [None] * (n + 1)
         lex[n] = [(0, 0)] + [None] * top
         for g in range(n - 1, -1, -1):
-            nxt, cur = lex[g + 1], list(lex[g + 1])
+            nxt = lex[g + 1]
+            cur = [None] * (top + 1) if is_req[g] else list(nxt)
             for x in opts[g]:
                 k = x.q // step
                 for s in range(k, top + 1):
@@ -588,9 +834,11 @@ def _by_need_round(free, wants, budget, node_limit):
         def alone(g, orders):  # суммы кластеров g…, которые набирают поставки только этих заявок (по одной на кластер)
             r = memo.get((g, orders))
             if r is None:
-                r = 1
-                if g < n:
-                    nxt = r = alone(g + 1, orders)
+                if g == n:
+                    r = 1
+                else:
+                    nxt = alone(g + 1, orders)
+                    r = 0 if is_req[g] else nxt
                     for o in orders:
                         for q in sizes[g].get(o, ()):
                             r |= nxt << q
@@ -614,7 +862,7 @@ def _by_need_round(free, wants, budget, node_limit):
             if other:  # новая заявка, с которой взятые наберут остаток, — первой
                 orders = {x.order for x in chosen}
                 other.sort(key=lambda t: not completes(g + 1, orders | {t[1].order}, remaining - t[0]))
-            skip = [None] if fits(g + 1, rp, st, remaining) else []
+            skip = [] if is_req[g] else ([None] if fits(g + 1, rp, st, remaining) else [])
             return same + skip + other if chosen else other + skip
 
         def prune(g, chosen, remaining, best_score):
@@ -679,6 +927,8 @@ def main():
     a = ap.parse_args()
     d = json.loads(sys.stdin.read() if a.input == "-" else open(a.input, encoding="utf-8").read())
     packing, allow_repack = d.get("packing"), d.get("allow_repack", True) is not False
+    include_ids = d.get("include_supply_ids") or ()
+    include_clusters = d.get("include_clusters") or ()
     try:
         if packing is not None and (not isinstance(packing, dict) or packing.get("type") not in ("BOX", "PALLET")):
             raise KitError('packing — {"type": "BOX" | "PALLET", "box_size", "pallet_size"} или null')
@@ -686,13 +936,14 @@ def main():
             r = rows_from_orders(d["orders"], d["sku"], d.get("now"), d.get("dropoff_ids"))
         elif a.command == "by_need":
             r = by_need(d["rows"], d["need"], d.get("exclude_supply_ids") or (), d.get("total"),
-                        int(d.get("node_limit", 1000000)), packing, allow_repack)
+                        int(d.get("node_limit", 1000000)), packing, allow_repack, include_ids, include_clusters)
         elif d.get("targets"):
             r = select_many(d["rows"], d["targets"], d.get("allow_repeats", True), d.get("exclude_supply_ids") or (),
                             int(d.get("node_limit", 300000)), packing, allow_repack)
         else:
             r = select(d["rows"], d["target"], d.get("allow_repeats", True), d.get("exclude_supply_ids") or (),
-                       int(d.get("node_limit", 300000)), packing, allow_repack)
+                       int(d.get("node_limit", 300000)), packing, allow_repack, include_ids, include_clusters,
+                       d.get("need"))
     except (KitError, KeyError) as e:
         print(f"Ошибка: {e}", file=sys.stderr)
         sys.exit(2)
